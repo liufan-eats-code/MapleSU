@@ -1,0 +1,273 @@
+name: Build Manager
+
+on:
+  push:
+    branches:
+      - 'ci/verify-*'
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Build variant
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+        required: true
+  pull_request:
+    paths:
+      - '.github/workflows/build-manager.yml'
+      - 'manager/**'
+      - 'client/**'
+      - 'image-core/**'
+      - 'installer-core/**'
+      - 'runtime/**'
+      - 'patch-engine/**'
+      - 'jailbreak-providers/**'
+      - 'module-policy/**'
+      - 'module-tools/**'
+      - 'third_party/**'
+      - 'tools/**'
+      - 'gradle/**'
+      - '*.gradle.kts'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manager-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  manager:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up Java 21
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Set up MinGW host compiler
+        id: msys2
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Prepare Android, Rust and native layout build tools
+        run: |
+          Write-Output '::group::Android platform 37, build-tools, CMake and NDKs'
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-37.0' 'build-tools;37.0.0' 'cmake;3.22.1' 'ndk;26.1.10909125' 'ndk;28.2.13676358'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Output '::endgroup::'
+          Write-Output '::group::Rust host and Android toolchains'
+          rustup toolchain install 1.99.1-x86_64-pc-windows-gnu --profile minimal --target aarch64-linux-android
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Output '::endgroup::'
+          Write-Output '::group::Python native build dependencies'
+          python -m pip install -r requirements-native.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Output '::endgroup::'
+          "MAPLESU_PYTHON=$((Get-Command python).Source)" >> $env:GITHUB_ENV
+          "ANDROID_SDK_ROOT=$env:ANDROID_HOME" >> $env:GITHUB_ENV
+          $env:GRADLE_USER_HOME = Join-Path $env:RUNNER_TEMP "manager-gradle"
+          "GRADLE_USER_HOME=$env:GRADLE_USER_HOME" >> $env:GITHUB_ENV
+          Write-Output '::group::Host kernel layout compiler dependencies'
+          python tools/prepare_host_dependencies.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Output '::endgroup::'
+      - name: Restore packaged SDK and kernel components
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $locked = Get-Content -LiteralPath .github/release-inputs.json -Raw | ConvertFrom-Json
+          Write-Output "Restoring $($locked.asset) from $($locked.tag)"
+          gh release download $locked.tag --repo FengQiuFQ/MapleSU --pattern $locked.asset --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/restore_release_inputs.py --archive (Join-Path $env:RUNNER_TEMP $locked.asset) --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify accepted native inputs before release signing
+        if: github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $locked = Get-Content -LiteralPath .github/release-inputs.json -Raw | ConvertFrom-Json
+          if (-not $locked.acceptance.asset) { throw 'Native input acceptance receipt is required.' }
+          gh release download $locked.tag --repo FengQiuFQ/MapleSU --pattern $locked.acceptance.asset --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $acceptance = Join-Path $env:RUNNER_TEMP $locked.acceptance.asset
+          python tools/check_release_acceptance.py --archive (Join-Path $env:RUNNER_TEMP $locked.asset) --acceptance $acceptance --output (Join-Path $env:RUNNER_TEMP 'NATIVE-ACCEPTANCE-VERIFIED.json')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "MAPLESU_RELEASE_ACCEPTANCE=$acceptance" >> $env:GITHUB_ENV
+      - name: Fetch native extractor Rust dependencies
+        run: |
+          cargo +1.99.1-x86_64-pc-windows-gnu fetch --locked --manifest-path jailbreak-providers/ghostlock/extractor-native/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build debug Manager
+        if: inputs.variant != 'release'
+        env:
+          MINGW_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          ./gradlew.bat :manager:assembleDebug `
+            "-PmaplesuNormalPayloadDirectory=$env:MAPLESU_RELEASE_NORMAL_PAYLOAD" `
+            '-PmaplesuRustToolchain=1.99.1-x86_64-pc-windows-gnu' `
+            "-PmaplesuMingwBin=$env:MINGW_ROOT/ucrt64/bin" `
+            --no-daemon --no-build-cache --no-configuration-cache --max-workers=2 --console=plain --stacktrace
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Freeze Beta Manager version
+        if: github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SELECTED_BRANCH: ${{ github.ref_name }}
+        run: |
+          if ($env:SELECTED_BRANCH -ne $env:DEFAULT_BRANCH) {
+            throw 'Signed release builds must run from the default branch.'
+          }
+          python tools/publish_nightly.py prepare --identity manager-version.json --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Regress the exact release Manager before signing
+        if: github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        env:
+          MINGW_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          ./gradlew.bat :image-core:checkUltraInitBootProducerFixtures :image-core:checkBootRecoveryFixtures :image-core:checkRamdiskRecoveryFileFixtures :manager:testReleaseUnitTest `
+            '-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false' `
+            "-PmaplesuNormalPayloadDirectory=$env:MAPLESU_RELEASE_NORMAL_PAYLOAD" `
+            '-PmaplesuRustToolchain=1.99.1-x86_64-pc-windows-gnu' `
+            "-PmaplesuMingwBin=$env:MINGW_ROOT/ucrt64/bin" `
+            --dependency-verification strict --no-daemon --no-build-cache --no-configuration-cache --max-workers=2 --console=plain `
+            --tests 'com.maplesu.core.ui.screen.flash.*' `
+            --tests com.maplesu.core.ui.util.OperationErrorTextTest `
+            --tests com.maplesu.core.ui.component.OperationErrorsTest `
+            --tests dev.maplesu.manager.runtime.BoundedPageReadTest `
+            --tests com.maplesu.core.ui.screen.module.ModuleToggleStateTest `
+            --tests com.maplesu.core.ui.screen.module.ModuleRemovalStateTest `
+            --tests com.maplesu.core.ui.screen.module.ModuleOperationScopeTest `
+            --tests com.maplesu.core.ui.screen.module.FlashRecoveryActionContractTest `
+            --tests dev.maplesu.manager.runtime.ultra.UltraBugreportDiagnosticsTest `
+            --tests dev.maplesu.manager.workmode.ui.WorkModeSheetModelTest `
+            --tests dev.maplesu.manager.workmode.ui.SwitchFlowUltraEnvBlockerTest `
+            --tests dev.maplesu.manager.installer.InstallPartitionTest `
+            --tests dev.maplesu.manager.installer.InstallTargetDispatchTest `
+            --tests dev.maplesu.manager.installer.DirectInstallSourceWiringTest `
+            --tests dev.maplesu.manager.installer.DirectInstallPreparationContractTest `
+            --tests dev.maplesu.manager.ultrakernel.UltraInitBootRoutingTest `
+            --tests 'com.maplesu.core.ui.screen.install.*' `
+            --tests 'com.maplesu.core.ui.screen.settings.UltraEnvironmentPanel*' `
+            --tests dev.maplesu.manager.runtime.authorization.SuperuserEnabledOperationTest `
+            --tests dev.maplesu.manager.runtime.authorization.SuperuserSnapshotDetailedTest `
+            --tests dev.maplesu.manager.modules.compat.UltraModuleInstallCompletionTest `
+            --tests dev.maplesu.manager.modules.ModuleMutationFlowTest `
+            --tests dev.maplesu.manager.modules.ScriptModuleUninstallReconciliationTest `
+            --tests dev.maplesu.manager.modules.RootModuleTreeTest `
+            --tests dev.maplesu.manager.modules.RootModuleInventoryTest `
+            --tests dev.maplesu.manager.modules.ForeignDiskModuleTest `
+            --tests dev.maplesu.manager.modules.LiteModuleRuntimeStateTest `
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelFragmentedCodeTest `
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelInitTextPaddingTest `
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelManagerClaimCarrierTest `
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelManagerClaimSourceFragmentsTest `
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelHeaderRetentionTest `
+            --tests dev.maplesu.manager.ultrakernel.InstallerRecoveryMetadataTest `
+            --tests dev.maplesu.manager.modules.ModuleInstallObservationTest `
+            --tests dev.maplesu.manager.modules.ModuleOperationWiringTest `
+            --tests dev.maplesu.manager.modules.webui.ModuleWebUiOrchestrationTest `
+            --tests dev.maplesu.manager.workmode.backend.KsuBackendRegistryTest `
+            --tests 'dev.maplesu.manager.jailbreak.*' `
+            --tests dev.maplesu.manager.ksu.KsuSettingsFeatureOutputTest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Preserve exact release Manager regression results
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: MapleSU-release-junit-${{ github.sha }}
+          path: manager/build/test-results/testReleaseUnitTest/TEST-*.xml
+          if-no-files-found: error
+      - name: Build and sign release Manager
+        if: github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SELECTED_BRANCH: ${{ github.ref_name }}
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          MAPLE_RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          MAPLE_RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          MAPLE_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          MINGW_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          Write-Output '::group::Prepare release signing key'
+          if ($env:SELECTED_BRANCH -ne $env:DEFAULT_BRANCH) {
+            throw 'Signed release builds must run from the default branch.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:KEYSTORE) -or [string]::IsNullOrWhiteSpace($env:MAPLE_RELEASE_STORE_PASSWORD) -or [string]::IsNullOrWhiteSpace($env:MAPLE_RELEASE_KEY_ALIAS) -or [string]::IsNullOrWhiteSpace($env:MAPLE_RELEASE_KEY_PASSWORD)) {
+            throw 'Configure KEYSTORE, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD in Actions Secrets.'
+          }
+          $env:MAPLE_RELEASE_STORE_FILE = Join-Path $env:RUNNER_TEMP 'maplesu-release.jks'
+          try {
+            [IO.File]::WriteAllBytes($env:MAPLE_RELEASE_STORE_FILE, [Convert]::FromBase64String($env:KEYSTORE))
+            Write-Output '::endgroup::'
+            Write-Output '::group::Compile native code, Kotlin, resources and signed APK'
+            ./gradlew.bat :manager:assembleRelease `
+              "-PmaplesuNormalPayloadDirectory=$env:MAPLESU_RELEASE_NORMAL_PAYLOAD" `
+              '-PmaplesuRustToolchain=1.99.1-x86_64-pc-windows-gnu' `
+              "-PmaplesuMingwBin=$env:MINGW_ROOT/ucrt64/bin" `
+              --no-daemon --no-build-cache --no-configuration-cache --max-workers=2 --console=plain --stacktrace
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            Write-Output '::endgroup::'
+            Remove-Item -LiteralPath $env:MAPLE_RELEASE_STORE_FILE -Force -ErrorAction SilentlyContinue
+          }
+      - name: Preserve signed Manager APK and source identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: MapleSU-${{ inputs.variant || 'debug' }}-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            manager/build/outputs/apk/**/*.apk
+            manager/build/outputs/mapping/release/mapping.txt
+            manager/build/generated/suShimJni/arm64-v8a/libmaplesu_l3_su.so
+            manager/build/reports/su-shim/*.json
+            manager-version.json
+      - name: Publish verified Beta archive and update channel
+        if: github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $apks = @(Get-ChildItem -LiteralPath manager/build/outputs/apk/release -Filter '*.apk')
+          if ($apks.Count -ne 1) { throw 'Expected exactly one signed Manager APK.' }
+          $locked = Get-Content -LiteralPath .github/release-inputs.json -Raw | ConvertFrom-Json
+          python tools/publish_nightly.py publish --acceptance $env:MAPLESU_RELEASE_ACCEPTANCE --identity manager-version.json --apk $apks[0].FullName --inputs (Join-Path $env:RUNNER_TEMP $locked.asset) --build-tools "$env:ANDROID_HOME/build-tools/37.0.0" --su-shim manager/build/generated/suShimJni/arm64-v8a/libmaplesu_l3_su.so --output manager/build/nightly-publication
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Upload native logs on build failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: MapleSU-native-diagnostics-${{ github.sha }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            manager/build/jailbreakProviders/**/build.json
+            manager/build/jailbreakProviders/**/build.log
+            manager/build/jailbreakProviders/**/verify-build.txt
+      - name: Preserve Nightly publication receipts
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.variant == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: MapleSU-nightly-publication-${{ github.sha }}
+          if-no-files-found: ignore
+          path: |
+            manager/build/nightly-publication/*.json
