@@ -221,6 +221,10 @@ fun IntentDispatcher(intentChannel: ReceiveChannel<Intent>) {
         when (action) {
             is PendingAction.InstallModule -> {
                 if (action.requiresConfirmation) {
+                    // A confirmation is already showing: a second ZIP intent must not
+                    // swap the pending install out from under the dialog the user is
+                    // reading. It has to be opened again after this one is resolved.
+                    if (pendingZipInstall != null) return@CollectIntentChannel
                     pendingZipInstall = action
                     installDialog.showConfirm(
                         title = resources.getString(R.string.module),
@@ -267,7 +271,7 @@ fun IntentDispatcher(intentChannel: ReceiveChannel<Intent>) {
                     if (failure != null) {
                         Toast.makeText(
                             context,
-                            resources.getString(R.string.module_webui_open_failed, failure.describe()),
+                            resources.getString(R.string.module_webui_open_failed, com.maplesu.core.ui.util.OperationErrorText.localize(failure.describe())),
                             Toast.LENGTH_LONG,
                         ).show()
                     }
