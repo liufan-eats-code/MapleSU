@@ -1,0 +1,137 @@
+name: Source checks
+
+on:
+  push:
+    branches:
+      - 'ci/source-*'
+  workflow_dispatch:
+    inputs:
+      raw_boot_art_test:
+        description: Replay the reported signed Beta on Android ART
+        type: boolean
+        default: false
+      raw_boot_qemu_test:
+        description: 'Boot and inspect the raw kernel carrier after free_initmem on hardened 6.12 QEMU'
+        type: boolean
+        default: false
+      raw_boot_fixture:
+        description: 'Exact original boot image fixture'
+        type: choice
+        options: [oppo-pad5pro-20261218, boot2-20261219]
+        default: oppo-pad5pro-20261218
+      raw_boot_test:
+        description: 'Run the exact OPPO 6.12 production boot kernel patch regression'
+        type: boolean
+        default: false
+      ui_regression_test:
+        description: 'Run the focused Manager operation presentation and continuation regressions'
+        type: boolean
+        default: false
+      native_cleanup_test:
+        description: 'Run the focused native SU cleanup regression'
+        type: boolean
+        default: false
+      native_kmis:
+        description: 'Optional JSON array of Ultra native KMI families to rebuild'
+        type: string
+        default: ''
+      native_source_run:
+        description: 'Completed six-family Ultra native run to aggregate and build raw consumers'
+        type: string
+        default: ''
+      native_publication_run:
+        description: 'Completed raw publication run to package the next native input archive'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.ui_regression_test && '-ui' || '' }}${{ inputs.raw_boot_test && format('-raw-boot-{0}', inputs.raw_boot_fixture) || '' }}${{ inputs.raw_boot_qemu_test && '-qemu-raw' || '' }}${{ inputs.raw_boot_art_test && '-art-raw' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Restore pinned Manager build inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'build-tools;37.0.0'
+          asset=$(jq -er .asset .github/release-inputs.json)
+          gh release download "$(jq -er .tag .github/release-inputs.json)" --repo FengQiuFQ/MapleSU --pattern "$asset" --dir "$RUNNER_TEMP"
+          python3 tools/restore_release_inputs.py --archive "$RUNNER_TEMP/$asset" --github-env "$GITHUB_ENV"
+      - name: Test actual module installer with the pinned original HMA package
+        env:
+          MAPLESU_HMA_OSS179_ZIP: ${{ runner.temp }}/HMA-OSS-ZYGISK-oss-179-release.zip
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output "$MAPLESU_HMA_OSS179_ZIP" 'https://github.com/frknkrc44/HMA-OSS/releases/download/oss-179/HMA-OSS-ZYGISK-oss-179-release.zip'
+          printf 'c7b99d668db58bb0acb51cbb01859b8c7736b978957d4dcad83bd177edb65e4d  %s\n' "$MAPLESU_HMA_OSS179_ZIP" | sha256sum --check --strict
+          mkdir -p .build/module-installer
+          python3 scripts/tests/test-ksu-module-contract.py 2>&1 | tee .build/module-installer/result.log
+      - name: Test actual Manager operation presentation and lifecycle
+        env:
+          MAPLESU_PYTHON: python3
+        run: |
+          bash gradlew :image-core:checkUltraInitBootProducerFixtures :image-core:checkBootRecoveryFixtures :image-core:checkRamdiskRecoveryFileFixtures :manager:testDebugUnitTest --dependency-verification strict \
+            --no-build-cache --no-configuration-cache --max-workers=2 --console=plain \
+            --tests 'com.maplesu.core.ui.screen.flash.*' \
+            --tests 'dev.maplesu.manager.workmode.snapshot.*' \
+            --tests dev.maplesu.manager.runtime.ultra.UltraBugreportDiagnosticsTest \
+            --tests dev.maplesu.manager.workmode.ui.WorkModeSheetModelTest \
+            --tests dev.maplesu.manager.workmode.ui.SwitchFlowUltraEnvBlockerTest \
+            --tests dev.maplesu.manager.installer.InstallPartitionTest \
+            --tests dev.maplesu.manager.installer.InstallTargetDispatchTest \
+            --tests dev.maplesu.manager.installer.DirectInstallSourceWiringTest \
+            --tests dev.maplesu.manager.installer.DirectInstallPreparationContractTest \
+            --tests dev.maplesu.manager.ultrakernel.UltraInitBootRoutingTest \
+            --tests 'com.maplesu.core.ui.screen.install.*' \
+            --tests com.maplesu.core.ui.util.OperationErrorTextTest \
+            --tests com.maplesu.core.ui.component.OperationErrorsTest \
+            --tests dev.maplesu.manager.runtime.BoundedPageReadTest \
+            --tests com.maplesu.core.ui.screen.module.ModuleToggleStateTest \
+            --tests com.maplesu.core.ui.screen.module.ModuleRemovalStateTest \
+            --tests com.maplesu.core.ui.screen.module.ModuleOperationScopeTest \
+            --tests com.maplesu.core.ui.screen.module.FlashRecoveryActionContractTest \
+            --tests 'com.maplesu.core.ui.screen.settings.UltraEnvironmentPanel*' \
+            --tests dev.maplesu.manager.runtime.authorization.SuperuserEnabledOperationTest \
+            --tests dev.maplesu.manager.runtime.authorization.SuperuserSnapshotDetailedTest \
+            --tests dev.maplesu.manager.modules.compat.UltraModuleInstallCompletionTest \
+            --tests dev.maplesu.manager.modules.ModuleMutationFlowTest \
+            --tests dev.maplesu.manager.modules.ScriptModuleUninstallReconciliationTest \
+            --tests dev.maplesu.manager.modules.RootModuleTreeTest \
+            --tests dev.maplesu.manager.modules.RootModuleInventoryTest \
+            --tests dev.maplesu.manager.modules.ForeignDiskModuleTest \
+            --tests dev.maplesu.manager.modules.LiteModuleRuntimeStateTest \
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelFragmentedCodeTest \
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelInitTextPaddingTest \
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelManagerClaimCarrierTest \
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelManagerClaimSourceFragmentsTest \
+            --tests dev.maplesu.manager.ultrakernel.UltraKernelHeaderRetentionTest \
+            --tests dev.maplesu.manager.ultrakernel.InstallerRecoveryMetadataTest \
+            --tests dev.maplesu.manager.modules.ModuleInstallObservationTest \
+            --tests dev.maplesu.manager.modules.ModuleOperationWiringTest \
+            --tests dev.maplesu.manager.modules.webui.ModuleWebUiOrchestrationTest \
+            --tests dev.maplesu.manager.workmode.backend.KsuBackendRegistryTest \
+            --tests 'dev.maplesu.manager.jailbreak.*' \
+            --tests dev.maplesu.manager.ksu.KsuSettingsFeatureOutputTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: manager-ui-junit-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            manager/build/test-results/testDebugUnitTest/TEST-*.xml
+            .build/module-installer/result.log
+          if-no-files-found: error
+          retention-days: 7
